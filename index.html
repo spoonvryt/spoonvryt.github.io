@@ -1,0 +1,832 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Egg Hunters</title>
+<style>
+  body{margin:0;overflow:hidden;background:#7cc4f0;color:#fff;font-family:system-ui,sans-serif}
+  canvas{width:100vw;height:100vh;display:block}
+  #ui{position:fixed;inset:auto 0 20px 0;text-align:center;padding:0 16px;text-shadow:0 2px 4px #000}
+  h1{margin:0;font-size:44px}
+  button{font-size:20px;padding:12px 28px;border:0;border-radius:8px;background:#ffd21f;color:#222}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <h1>Egg Hunters</h1>
+  <p>Swing with your arms. Steal eggs, escape the bears, hatch pets.<br>
+  X or Y: menu (poke with right hand) · Right stick: turn · Trigger: place trap / fly · A: shapeshift</p>
+  <button id="go">Enter VR</button>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+'use strict';
+// ================= math =================
+const add = (a,b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]];
+const sub = (a,b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+const mulv = (a,k) => [a[0]*k, a[1]*k, a[2]*k];
+const dot = (a,b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const len = a => Math.hypot(a[0], a[1], a[2]);
+const dist = (a,b) => len(sub(a,b));
+const flat = (a,b) => Math.hypot(a[0]-b[0], a[2]-b[2]);
+function mul(a,b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+    for (let k = 0; k < 4; k++) o[c*4+r] += a[k*4+r]*b[c*4+k];
+  return o;
+}
+function model(pos, size, yaw = 0, tilt = 0) {
+  const c = Math.cos(yaw), s = Math.sin(yaw), ct = Math.cos(tilt), st = Math.sin(tilt);
+  return new Float32Array([
+    c*size[0], 0, -s*size[0], 0,
+    s*st*size[1], ct*size[1], c*st*size[1], 0,
+    s*ct*size[2], -st*size[2], c*ct*size[2], 0,
+    pos[0], pos[1], pos[2], 1]);
+}
+
+// ================= world =================
+const BIOMES = [
+  { name:'Forest',       z:-25,  ground:[.22,.55,.2],  guard:[.45,.28,.14], speed:1.6, pet:['Squirrel','Fox'],   income:1,  hatch:3 },
+  { name:'Snow',         z:-55,  ground:[.85,.9,.95],  guard:[.9,.93,.97],  speed:2.3, pet:['Penguin','Yeti'],   income:3,  hatch:5 },
+  { name:'Lava',         z:-85,  ground:[.32,.12,.1],  guard:[.2,.1,.1],    speed:3.0, pet:['Salamander','Imp'], income:8,  hatch:8 },
+  { name:'Cosmic',       z:-115, ground:[.14,.08,.3],  guard:[.35,.2,.7],   speed:3.7, pet:['Comet','Nebula'],   income:20, hatch:10 },
+  { name:'Tophat Grove', z:-145, ground:[.1,.25,.14],  guard:[.8,.07,.07],  speed:4.4, pet:['Spoon Pet'],        income:50, hatch:12, hat:true },
+];
+const BASE = [0,0,4], PEN = [-7,0,4], PAD = [7,0,4], ARENA = [80,0,0];
+const solids = [];
+function solid(x,y,z,w,h,d,color) { solids.push({ min:[x-w/2,y-h/2,z-d/2], max:[x+w/2,y+h/2,z+d/2], pos:[x,y,z], size:[w,h,d], color }); }
+function rocks(cx, cz, color) {
+  for (const [x,z,w,h] of [[-6,8,1.6,.8],[5,5,2,1.3],[-4,-4,1.2,2.2],[8,-7,2.4,1],[0,10,1,.6],[-10,-10,1,3],[11,9,1,2.6]])
+    solid(cx+x, h/2, cz+z, w, h, w, color);
+}
+solid(0,-2.5,0, 30,5,20, [.45,.7,.3]);                       // base
+for (const b of BIOMES) {
+  solid(0,-2.5,b.z, 30,5,30, b.ground);
+  rocks(0, b.z, mulv(b.ground, .65));
+}
+for (const s of [-1,1]) solid(s*15.5,3,-75, 1,6,170, [.5,.4,.3]);
+solid(0,3,10.5, 30,6,1, [.5,.4,.3]); solid(0,3,-160.5, 30,6,1, [.5,.4,.3]);
+solid(ARENA[0],-2.5,0, 30,5,30, [.75,.65,.4]);               // guardian arena
+rocks(ARENA[0], 0, [.55,.45,.28]);
+for (const s of [-1,1]) { solid(ARENA[0]+s*15.5,3,0, 1,6,32, [.4,.3,.25]); solid(ARENA[0],3,s*15.5, 30,6,1, [.4,.3,.25]); }
+
+// ================= saved progress =================
+const SAVE = { coins:0, day:'', pets:[], owned:{}, wear:{}, speed:0 };
+try { Object.assign(SAVE, JSON.parse(localStorage.getItem('eggHunters') || '{}')); } catch {}
+function save() { try { localStorage.setItem('eggHunters', JSON.stringify(SAVE)); } catch {} }
+function daily() {
+  const today = new Date().toDateString();
+  if (SAVE.day !== today) { SAVE.day = today; SAVE.coins += 250; save(); say('Daily reward: +250 coins'); }
+}
+function buy(id, cost) {
+  if (SAVE.owned[id]) return true;
+  if (SAVE.coins < cost) { say('Not enough coins (need ' + cost + ')'); return false; }
+  SAVE.coins -= cost; SAVE.owned[id] = true; save(); say('Bought!'); beep(900,.2); return true;
+}
+
+// ================= game state =================
+let off = BASE.slice(), vel = [0,0,0], yaw = 0, mode = 'normal', sub_ = '', carrying = null, incoming = null;
+let message = '', messageTime = 0, clock = 0, disguised = false;
+const mods = { size:1, arms:1, punch:false, fly:false, boost:false, ghost:false, lowGravity:false, freeze:false };
+const hands = [0,1].map(() => ({ tracked:false, raw:[0,0,0], local:[0,0,0], prev:null, world:[0,0,0], last:[0,0,0], speed:0, grip:null }));
+let headLocal = [0,1.6,0];
+function say(t) { message = t; messageTime = 4; }
+function rotate(v, a = yaw) { const c = Math.cos(a), s = Math.sin(a); return [c*v[0]+s*v[2], v[1], -s*v[0]+c*v[2]]; }
+const toWorld = l => add(rotate(mulv(l, mods.size)), off);
+const headWorld = () => toWorld(headLocal);
+function teleport(p) { off = sub(p, rotate(mulv([headLocal[0],0,headLocal[2]], mods.size))); vel = [0,0,0]; for (const h of hands) { h.grip = null; h.prev = null; h.world = headWorld(); } }
+
+// normal mode actors
+const eggs = [], bears = [];
+BIOMES.forEach((b,i) => {
+  const nest = [0,0,b.z-6];
+  for (let k = -1; k <= 1; k++) eggs.push({ biome:i, home:[k*1.6,.45,b.z-6], pos:[k*1.6,.45,b.z-6], there:true, wait:0 });
+  bears.push({ biome:i, home:add(nest,[0,0,-2.5]), pos:add(nest,[0,0,-2.5]), yaw:0, stun:0, chasing:false });
+});
+const traps = [];
+const rival = { pos:[13,0,8], yaw:0, stun:0, loot:null, timer:45, active:false };
+// guardian mode actors
+let thieves = [], allies = [], guardEggs = [], roundTime = 0;
+
+function walk(a, target, speed, dt) {
+  const dx = target[0]-a.pos[0], dz = target[2]-a.pos[2], d = Math.hypot(dx,dz);
+  if (d < .05) return d;
+  const s = Math.min(d, speed*dt);
+  a.pos = [a.pos[0]+dx/d*s, 0, a.pos[2]+dz/d*s]; a.yaw = Math.atan2(dx,dz);
+  return d;
+}
+function dropCarried() {
+  if (!carrying) return;
+  carrying.there = true; carrying.pos = carrying.home.slice(); carrying = null;
+}
+function hatch(biome) {
+  const b = BIOMES[biome];
+  let name = b.pet[Math.random()*b.pet.length|0], income = b.income;
+  if (b.hat) { if (Math.random() < .01) { name = 'Hatted Spoon Pet'; income = 500; } }
+  else if (Math.random() < .05) { name = 'Golden ' + name; income *= 5; }
+  SAVE.pets.push({ name, income }); SAVE.pets.sort((x,y) => y.income-x.income); SAVE.pets.length = Math.min(8, SAVE.pets.length);
+  save(); say('Hatched: ' + name + ' (+' + income + '/s)'); beep(700,.15); setTimeout(() => beep(1050,.3), 150);
+}
+let payClock = 0;
+function normalRules(dt) {
+  const head = headWorld();
+  for (const e of eggs) {
+    if (!e.there) { if (e !== carrying && (e.wait -= dt) <= 0) { e.there = true; e.pos = e.home.slice(); } continue; }
+    if (!carrying && (dist(head,e.pos) < .7*mods.size || hands.some(h => h.tracked && dist(h.world,e.pos) < .45*mods.size))) {
+      carrying = e; e.there = false; say('Run! Get it to your pen'); beep(500,.2);
+    }
+  }
+  for (const g of bears) {
+    const b = BIOMES[g.biome];
+    g.chasing = carrying !== null && carrying.biome === g.biome && !mods.ghost;
+    if (g.stun > 0) { g.stun -= dt; continue; }
+    if (mods.freeze) continue;
+    walk(g, g.chasing ? head : g.home, g.chasing ? b.speed : 1.5, dt);
+    if (g.chasing && flat(g.pos,head) < 1 && head[1] < 2.8) {
+      say('The bear got you!'); beep(90,.6); dropCarried(); vel = [0,4,5]; g.stun = 2;
+    }
+    for (const t of traps) if (!t.used && flat(g.pos,t.pos) < .9) { t.used = true; g.stun = 6; beep(200,.3); }
+  }
+  if (carrying && !incoming && flat(head,PEN) < 3) {
+    incoming = { biome:carrying.biome, time:BIOMES[carrying.biome].hatch };
+    carrying.wait = 8; carrying = null; say('Hatching...');
+  }
+  if (incoming && (incoming.time -= dt) <= 0) { hatch(incoming.biome); incoming = null; }
+  if ((payClock += dt) >= 1) { payClock = 0; SAVE.coins += SAVE.pets.reduce((s,p) => s+p.income, 0); save(); }
+  if (flat(head,PAD) < 2) {                           // training pad: swinging raises speed
+    const effort = hands.reduce((s,h) => s + (h.tracked ? Math.min(h.speed,4) : 0), 0);
+    if (effort > 1.5 && SAVE.speed < 100) { SAVE.speed = Math.min(100, SAVE.speed + effort*dt*.5); say('Training... speed ' + (SAVE.speed|0)); }
+  }
+  // rival gorilla tries to steal a pet
+  if (!rival.active) {
+    if (SAVE.pets.length && (rival.timer -= dt) <= 0) { rival.active = true; rival.pos = [13,0,8]; say('A rival is after your pets!'); }
+  } else if (rival.stun > 0) { if ((rival.stun -= dt) <= 0) endRival(); }
+  else if (!mods.freeze) {
+    if (walk(rival, rival.loot ? [13,0,8] : PEN, 2, dt) < .5) {
+      if (rival.loot) { say('Rival escaped with ' + rival.loot.name); rival.loot = null; endRival(); save(); }
+      else rival.loot = SAVE.pets.shift() || null;
+    }
+  }
+}
+function endRival() { if (rival.loot) { SAVE.pets.unshift(rival.loot); rival.loot = null; save(); } rival.active = false; rival.timer = 60; }
+
+// ----- Be the Guardian -----
+const spawnPoint = () => { const a = Math.random()*6.283; return [ARENA[0]+Math.cos(a)*14, 0, Math.sin(a)*14]; };
+function startGuardian(kind) {
+  dropCarried(); endRival(); mode = 'guardian'; sub_ = kind; disguised = false; roundTime = 90;
+  guardEggs = [-2,-1,0,1,2].map(k => ({ pos:[ARENA[0]+k*.8,.45,0], there:true }));
+  thieves = [0,1,2,3].map(() => ({ pos:spawnPoint(), yaw:0, stun:0, loot:null, speed:1.5+Math.random()*.8 }));
+  allies = kind === '2 Guardians' ? [{ pos:add(ARENA,[2,0,-2]), yaw:0, stun:0 }] : [];
+  teleport(add(ARENA,[0,0,3])); say(kind + ': protect your eggs for 90 seconds!');
+}
+function goHome() { mode = 'normal'; disguised = false; teleport(BASE); }
+function finish(won) {
+  if (won) { SAVE.coins += 150; save(); }
+  say(won ? 'You win! +150 coins' : 'All your eggs were stolen'); goHome();
+}
+function guardianRules(dt) {
+  const head = headWorld();
+  for (const t of thieves) {
+    if (t.stun > 0) { if ((t.stun -= dt) <= 0) t.pos = spawnPoint(); continue; }
+    const hit = hands.some(h => h.tracked && !disguised && dist(h.world, add(t.pos,[0,.7,0])) < .7*mods.size) || allies.some(a => flat(a.pos,t.pos) < .9);
+    if (hit) {
+      if (t.loot) { t.loot.there = true; t.loot = null; }
+      beep(300,.15);
+      if (sub_ === 'Infection') { thieves = thieves.filter(x => x !== t); allies.push(t); say('Infected! They guard for you now'); }
+      else t.stun = mods.punch ? 6 : 3;
+      continue;
+    }
+    if (mods.freeze) continue;
+    if (t.loot) {
+      const out = add(ARENA, mulv(sub(t.pos,ARENA), 15/Math.max(1,flat(t.pos,ARENA))));
+      walk(t, t.exit || (t.exit = out), t.speed, dt);
+      if (flat(t.pos,t.exit) < .3) { t.loot = null; t.exit = null; t.pos = spawnPoint(); say('An egg got away!'); beep(90,.4); }
+    } else {
+      const e = guardEggs.filter(x => x.there).sort((a,b) => flat(t.pos,a.pos)-flat(t.pos,b.pos))[0];
+      if (!e) continue;
+      let goal = e.pos;
+      if (!disguised && flat(head,t.pos) < 3) goal = add(t.pos, sub(t.pos,head));       // dodge you
+      walk(t, goal, t.speed, dt);
+      t.pos[0] = Math.max(ARENA[0]-14, Math.min(ARENA[0]+14, t.pos[0])); t.pos[2] = Math.max(-14, Math.min(14, t.pos[2]));
+      if (flat(t.pos,e.pos) < .5) { e.there = false; t.loot = e; t.exit = null; }
+    }
+  }
+  for (const a of allies) {
+    const prey = thieves.filter(t => t.stun <= 0).sort((x,y) => flat(a.pos,x.pos)-flat(a.pos,y.pos))[0];
+    if (prey) walk(a, prey.pos, sub_ === 'Infection' ? 1.2 : 1.8, dt);
+  }
+  roundTime -= dt;
+  if (!guardEggs.some(e => e.there) && !thieves.some(t => t.loot)) finish(false);
+  else if (roundTime <= 0 || !thieves.length) finish(true);
+}
+
+// ================= movement =================
+function pushOut(p, r, b) {
+  const q = p.map((v,i) => Math.max(b.min[i], Math.min(b.max[i], v)));
+  const d = sub(p,q), l = len(d);
+  if (l >= r) return null;
+  if (l > 1e-6) return mulv(d, (r-l)/l);
+  let best = null;
+  for (let i = 0; i < 3; i++) for (const e of [b.min[i]-r-p[i], b.max[i]+r-p[i]])
+    if (!best || Math.abs(e) < Math.abs(best.e)) best = { i, e };
+  const o = [0,0,0]; o[best.i] = best.e; return o;
+}
+function step(dt, trigger) {
+  const S = mods.size;
+  const boost = (1 + SAVE.speed/100) * (SAVE.owned.spring ? 1.2 : 1) * (mods.boost ? 2 : 1) * (carrying && !SAVE.owned.pack ? .85 : 1);
+  const arm = mods.arms + (SAVE.owned.extender ? .35 : 0);
+  let move = [0,0,0], gripping = 0;
+  for (const h of hands) {
+    if (!h.tracked) { h.grip = null; h.prev = null; continue; }
+    const shoulder = [headLocal[0], headLocal[1]-.25, headLocal[2]];
+    h.local = add(shoulder, mulv(sub(h.raw,shoulder), arm));
+    const delta = h.prev ? rotate(mulv(sub(h.local,h.prev), S)) : [0,0,0];
+    h.speed = h.prev ? dist(h.raw, h.rawPrev)/dt : 0;
+    h.prev = h.local; h.rawPrev = h.raw;
+    if (!h.grip) continue;
+    if (dot(delta,h.grip.n) > .006*S || dist(toWorld(h.local), h.grip.at) > .8*S) { h.grip = null; continue; }
+    move = sub(move, delta); gripping++;
+  }
+  if (gripping) {
+    move = mulv(move, 1/gripping);
+    off = add(off, move);
+    vel = add(mulv(vel,.6), mulv(move, .4*boost/dt));
+  } else {
+    vel[1] -= (mods.lowGravity ? 3 : 9.8)*dt;
+    off = add(off, mulv(vel,dt));
+  }
+  if (mods.fly && trigger && hands[1].tracked) {
+    const dir = sub(toWorld(hands[1].local), headWorld()), l = len(dir) || 1;
+    vel = mulv(dir, (mods.boost ? 14 : 7)/l);
+  }
+  const max = 7*Math.max(1,boost)*Math.sqrt(S);
+  if (len(vel) > max) vel = mulv(vel, max/len(vel));
+  let grounded = false;
+  const height = headLocal[1]*S;
+  for (const drop of [0, Math.max(0, height-.2*S)]) for (const b of solids) {
+    const p = headWorld(); p[1] -= drop;
+    const push = pushOut(p, .2*S, b);
+    if (!push) continue;
+    const n = mulv(push, 1/len(push)), into = dot(vel,n);
+    off = add(off,push); if (into < 0) vel = sub(vel, mulv(n,into));
+    if (n[1] > .7) grounded = true;
+  }
+  if (grounded && !gripping) { const f = Math.exp(-6*dt); vel[0] *= f; vel[2] *= f; }
+  for (const h of hands) {
+    if (!h.tracked) continue;
+    const target = toWorld(h.local);
+    h.last = h.world;
+    if (h.grip) { h.world = h.grip.at; continue; }
+    const from = h.world, d = dist(from,target), steps = d < 2 ? Math.max(1, Math.ceil(d/(.09*S))) : 1;
+    let p = target;
+    for (let s = 1; s <= steps && !h.grip; s++) {
+      p = add(from, mulv(sub(target,from), s/steps));
+      for (const b of solids) {
+        const push = pushOut(p, .09*S, b);
+        if (!push) continue;
+        p = add(p,push); h.grip = { at:p, n:mulv(push, 1/len(push)) };
+      }
+    }
+    h.world = p;
+    if (h.grip) {
+      off = add(off, sub(p,target));
+      const into = dot(vel,h.grip.n); if (into < 0) vel = sub(vel, mulv(h.grip.n,into));
+      h.pad?.hapticActuators?.[0]?.pulse(.3, 25);
+    }
+  }
+  if (off[1] < -10) goHome();
+}
+function punches() {                                   // a fast swing stuns bears and rivals
+  const targets = mode === 'normal' ? [...bears, ...(rival.active ? [rival] : [])] : [];
+  for (const h of hands) if (h.tracked && h.speed > 1.2) for (const t of targets) {
+    if (t.stun > 0 || dist(h.world, add(t.pos,[0,.9,0])) > (SAVE.owned.bat ? 1.4 : .9)*mods.size) continue;
+    t.stun = mods.punch ? 8 : SAVE.owned.bat ? 4 : 1.2; beep(150,.2); say('Bonk!');
+  }
+}
+
+// ================= menus =================
+let menu = null;                                        // { page, pos, yaw, ready }
+const COSMETICS = [['tophat','Top Hat','hat'],['crown','Crown','hat'],['shades','Shades','face'],['redfur','Red Fur','fur'],['blackfur','Black Fur','fur'],['goldfur','Gold Fur','fur']];
+const flag = k => () => { mods[k] = !mods[k]; };
+function pageItems(page) {
+  const back = ['< Back', () => menu.page = 'main'];
+  const go = p => () => menu.page = p;
+  const pass = (id,label,cost) => [SAVE.owned[id] ? label : label + ' - ' + cost, () => { if (buy(id,cost)) menu.page = id; }];
+  if (page === 'main') return [['Game Modes',go('modes')], ['Tool Shop',go('tools')], ['Cosmetics (50 each)',go('cosmetics')], ['Mod Menus',go('mods')], ['My Pets',go('pets')], ['Close',() => menu = null]];
+  if (page === 'modes') return [back, ['Steal an Egg', () => { goHome(); menu = null; }],
+    ...['1 Guardian','2 Guardians','Infection','Shapeshifter'].map(k => ['Guardian: '+k, () => { startGuardian(k); menu = null; }])];
+  if (page === 'tools') return [back, ...[['bat','Bat',100],['extender','Arm Extender',150],['trap','Bear Traps',120],['spring','Spring Gloves',200],['pack','Egg Backpack',180]]
+    .map(([id,label,c]) => [SAVE.owned[id] ? label+' (owned)' : label+' - '+c, () => buy(id,c)])];
+  if (page === 'cosmetics') return [back, ...COSMETICS.map(([id,label,slot]) => [
+    label + (SAVE.wear[slot] === id ? ' (on)' : SAVE.owned[id] ? '' : ' - 50'),
+    () => { if (buy(id,50)) { SAVE.wear[slot] = SAVE.wear[slot] === id ? null : id; save(); } }])];
+  if (page === 'mods') return [back, pass('sizeMenu','Size Menu',200), pass('armMenu','Arms Menu',300), pass('punchMenu','Punch Menu',400), pass('tpMenu','Teleport Menu',500), pass('opMenu','OP Menu',1000)];
+  if (page === 'sizeMenu') return [back, ...[['Tiny',.5],['Normal',1],['Big',1.8],['Giant',3]].map(([n,v]) => [n+(mods.size===v?' *':''), () => { const p = headWorld(); mods.size = v; teleport([p[0],0,p[2]]); }])];
+  if (page === 'armMenu') return [back, ...[['Normal',1],['Long',1.6],['Mega',2.4]].map(([n,v]) => [n+(mods.arms===v?' *':''), () => mods.arms = v])];
+  if (page === 'punchMenu') return [back, ['Power Punch: '+(mods.punch?'ON':'off'), flag('punch')]];
+  if (page === 'tpMenu') return [back, ['Home', () => { goHome(); menu = null; }], ...BIOMES.map(b => [b.name, () => { mode = 'normal'; teleport([0,0,b.z+10]); menu = null; }])];
+  if (page === 'opMenu') return [back, ...[['fly','Fly'],['boost','Speed Boost'],['ghost','Invisible to Bears'],['lowGravity','Moon Gravity'],['freeze','Freeze Everyone']].map(([k,n]) => [n+': '+(mods[k]?'ON':'off'), flag(k)])];
+  if (page === 'pets') return [back, ...SAVE.pets.slice(0,6).map((p,i) => [p.name+' - sell '+p.income*30, () => { SAVE.pets.splice(i,1); SAVE.coins += p.income*30; save(); }])];
+  return [back];
+}
+function openMenu() {
+  if (menu) { menu = null; return; }
+  const f = rotate([0,0,-1]), flatF = Math.hypot(f[0],f[2]) || 1;
+  const head = headWorld();
+  menu = { page:'main', yaw, pos:add(head, [f[0]/flatF*.55*mods.size, -.15*mods.size, f[2]/flatF*.55*mods.size]), ready:false };
+}
+function menuTouch() {
+  const h = hands[1];
+  if (!menu || !h.tracked) return;
+  const local = rotate(mulv(sub(toWorld(h.local), menu.pos), 1/mods.size), -menu.yaw);
+  const inside = Math.abs(local[0]) < .25 && Math.abs(local[1]) < .31;
+  if (local[2] > .05) menu.ready = true;                // finger must pull back between pokes
+  if (!menu.ready || !inside || local[2] > .02 || local[2] < -.1) return;
+  menu.ready = false;
+  const row = Math.floor((.31-local[1])/.62*8) - 1, item = pageItems(menu.page)[row];
+  if (item) { item[1](); beep(600,.08); }
+}
+
+// ================= settings, colors and online lobbies =================
+const COLORS = [['Blue',[.12,.38,.9]],['Red',[.8,.12,.1]],['Green',[.15,.65,.2]],['Yellow',[1,.8,.1]],['Purple',[.5,.2,.75]],
+  ['Orange',[1,.45,.05]],['Pink',[1,.4,.7]],['White',[.92,.92,.95]],['Black',[.2,.19,.22]]];
+SAVE.color = COLORS[SAVE.color] ? SAVE.color : 0;
+SAVE.settings = Object.assign({ turn:'Snap 30', sound:true, wrist:true }, SAVE.settings);
+const myFur = () => FUR[SAVE.wear.fur] || COLORS[SAVE.color][1];
+
+const MAX_PLAYERS = 10;
+const net = { peer:null, links:new Map(), players:new Map(), room:'', isHost:false, status:'Not in a lobby', clock:0, timer:null };
+let typed = '', tab = 'JOIN';
+function leave() {
+  clearTimeout(net.timer);
+  const p = net.peer; net.peer = null; net.room = ''; net.isHost = false; net.links.clear(); net.players.clear(); net.status = 'Not in a lobby';
+  p?.destroy();
+}
+function join(room, overflow = 1) {
+  leave();
+  if (typeof Peer === 'undefined') { net.status = 'Online service did not load'; return; }
+  net.room = room; net.status = 'Connecting...';
+  const hostId = 'egghunters-v1-' + room + (overflow > 1 ? '-' + overflow : '');
+  const retry = () => { if (net.room === room) net.timer = setTimeout(() => join(room, overflow), 1000 + Math.random()*2000); };
+  const first = net.peer = new Peer(hostId);                     // whoever gets the room id first hosts it
+  first.on('open', () => { if (net.peer !== first) return; net.isHost = true; net.status = 'Hosting'; });
+  first.on('connection', c => {
+    c.on('open', () => {
+      if (net.links.size >= MAX_PLAYERS-1) { c.send({ full:true }); setTimeout(() => c.close(), 500); return; }
+      net.links.set(c.peer, c);
+    });
+    c.on('data', d => {
+      if (!net.links.has(c.peer)) return;
+      receive(c.peer, d);
+      for (const [id,other] of net.links) if (id !== c.peer && other.open) other.send({ ...d, id:c.peer });
+    });
+    c.on('close', () => { net.links.delete(c.peer); net.players.delete(c.peer); });
+  });
+  first.on('error', e => {
+    if (net.peer !== first) return;
+    if (e.type !== 'unavailable-id') { if (!net.links.size) { net.status = 'Connection failed, retrying'; retry(); } return; }
+    first.destroy();                                             // room exists: connect to its host
+    const guest = net.peer = new Peer();
+    guest.on('error', () => { if (net.peer === guest) { net.status = 'Connection failed, retrying'; retry(); } });
+    guest.on('open', () => {
+      if (net.peer !== guest) return;
+      const c = guest.connect(hostId);
+      c.on('open', () => { net.links.set(hostId, c); net.status = 'Joined'; });
+      c.on('data', d => { if (d.full) join(room, overflow+1); else receive(d.id || hostId, d); });
+      c.on('close', () => { if (net.peer === guest) { net.players.clear(); net.status = 'Host left, reconnecting'; retry(); } });
+    });
+  });
+}
+// everything from the network is checked before it is used
+const num = (v, lo, hi) => Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : 0;
+const vec = v => [0,1,2].map(i => num(v?.[i], -200, 200));
+function receive(id, d) {
+  if (!d || !d.h) return;
+  if (!net.players.has(id) && net.players.size >= MAX_PLAYERS-1) return;
+  net.players.set(id, { head:vec(d.h), hands:[vec(d.l), vec(d.r)], a:num(d.a,-100,100), size:num(d.s,.5,3) || 1,
+    color:num(d.c,0,COLORS.length-1)|0, fur:FUR[d.f] ? d.f : null, hat:['tophat','crown'].includes(d.t) ? d.t : null,
+    face:d.g === 'shades' ? 'shades' : null, egg:Number.isInteger(d.e) && BIOMES[d.e] ? d.e : -1, age:0 });
+}
+let facing = Math.PI;
+function netTick(dt) {
+  for (const [id,p] of net.players) if ((p.age += dt) > 5) net.players.delete(id);
+  if ((net.clock += dt) < 1/15 || !net.links.size) return;
+  net.clock = 0;
+  const at = i => hands[i].tracked ? hands[i].world : headWorld();
+  const d = { h:headWorld(), l:at(0), r:at(1), a:facing, s:mods.size, c:SAVE.color, f:SAVE.wear.fur, t:SAVE.wear.hat,
+    g:SAVE.wear.face, e:carrying ? carrying.biome : -1 };
+  for (const c of net.links.values()) if (c.open) c.send(d);
+}
+function drawPlayers() {
+  for (const p of net.players.values()) {
+    const fur = FUR[p.fur] || COLORS[p.color][1], k = p.size, base = sub(p.head, [0,1.4*k,0]);
+    gorilla(base, p.a, k, fur, { hat:p.hat, face:p.face }, 0, true);
+    p.hands.forEach((hand, i) => {
+      const shoulder = add(base, rotate([(i ? -.38 : .38)*k, .95*k, 0], p.a));
+      for (let j = 1; j <= 5; j++) ball(add(shoulder, mulv(sub(hand,shoulder), j/5)), mulv([.2,.2,.2],k), j === 5 ? [.55,.45,.42] : fur);
+    });
+    if (p.egg >= 0) egg(add(p.head, [0,.7*k,0]), p.egg, .6*k);
+  }
+}
+
+// ----- the computer -----
+const COMP = [3.2, 1.25, 2], CW = 900, CH = 600, COMP_W = 1.2, COMP_H = .8;
+function computerButtons() {
+  const list = [], key = (label,x,y,w,act,h=76) => list.push({ label,x,y,w,h,act });
+  ['JOIN','COLORS','SETTINGS'].forEach((t,i) => key(t, 20+i*290, 15, 280, () => tab = t, 70));
+  if (tab === 'JOIN') {
+    ['1234567890','QWERTYUIOP','ASDFGHJKL','ZXCVBNM'].forEach((row,r) => [...row].forEach((ch,i) =>
+      key(ch, 20+i*86+(r === 2 ? 43 : 0), 185+r*82, 80, () => { if (typed.length < 10) typed += ch; })));
+    key('DEL', 640, 431, 240, () => typed = typed.slice(0,-1));
+    key('ENTER', 20, 515, 560, () => { join(typed || 'PUBLIC'); typed = ''; });
+    key('LEAVE', 600, 515, 280, leave);
+  } else if (tab === 'COLORS') {
+    COLORS.forEach(([name],i) => key(name + (SAVE.color === i && !SAVE.wear.fur ? ' *' : ''), 30+(i%3)*285, 130+(i/3|0)*140, 270,
+      () => { SAVE.color = i; SAVE.wear.fur = null; save(); }, 120));
+  } else {
+    const turns = ['Snap 30','Snap 45','Smooth','Off'], set = SAVE.settings;
+    key('Turning: ' + set.turn, 100, 140, 700, () => { set.turn = turns[(turns.indexOf(set.turn)+1)%4]; save(); }, 100);
+    key('Sound: ' + (set.sound ? 'ON' : 'off'), 100, 270, 700, () => { set.sound = !set.sound; save(); }, 100);
+    key('Wrist display: ' + (set.wrist ? 'ON' : 'off'), 100, 400, 700, () => { set.wrist = !set.wrist; save(); }, 100);
+  }
+  return list;
+}
+const pokeReady = [false,false];
+function computerTouch() {
+  hands.forEach((h,i) => {
+    if (!h.tracked) return;
+    const l = sub(toWorld(h.local), COMP);
+    if (l[2] > .06) pokeReady[i] = true;
+    if (!pokeReady[i] || l[2] > .02 || l[2] < -.15 || Math.abs(l[0]) > COMP_W/2 || Math.abs(l[1]) > COMP_H/2) return;
+    pokeReady[i] = false;
+    const x = (l[0]/COMP_W+.5)*CW, y = (.5-l[1]/COMP_H)*CH;
+    const b = computerButtons().find(b => x >= b.x && x <= b.x+b.w && y >= b.y && y <= b.y+b.h);
+    if (b) { b.act(); beep(600,.06); }
+  });
+}
+let compPanel;
+function drawComputer(proj, view) {
+  compPanel ||= panel(CW, CH);
+  const p = compPanel, g = p.g, buttons = computerButtons();
+  const players = net.room ? 'Lobby ' + net.room + ': ' + net.status + ', ' + (net.players.size+1) + ' here' : net.status;
+  const top = tab === 'JOIN' ? [players, 'Code: ' + typed + '_   (empty = public)'] : [];
+  const key = JSON.stringify([top, buttons.map(b => b.label)]);
+  gl.useProgram(textProg); gl.bindTexture(gl.TEXTURE_2D, p.tex);
+  if (p.key !== key) {
+    p.key = key; g.fillStyle = '#0d1420'; g.fillRect(0,0,CW,CH);
+    g.textAlign = 'center'; g.textBaseline = 'middle'; g.font = 'bold 30px sans-serif';
+    for (const b of buttons) {
+      g.fillStyle = tab === 'COLORS' && b.y > 100 ? 'rgb(' + COLORS.find(c => b.label.startsWith(c[0]))[1].map(v => v*200|0) + ')' : b.label === tab ? '#1f7a46' : '#2f4a72';
+      g.fillRect(b.x,b.y,b.w,b.h);
+      g.fillStyle = b.label.startsWith('White') || b.label.startsWith('Yellow') ? '#111' : '#fff';
+      g.fillText(b.label, b.x+b.w/2, b.y+b.h/2, b.w-8);
+    }
+    g.fillStyle = '#7dffa8'; top.forEach((t,i) => g.fillText(t, CW/2, 112+i*44, CW-40));
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,p.c);
+  }
+  gl.uniformMatrix4fv(T.proj,false,proj); gl.uniformMatrix4fv(T.view,false,view); gl.uniformMatrix4fv(T.m,false,model(COMP, [COMP_W,COMP_H,.001]));
+  bind(CUBE); gl.drawArrays(gl.TRIANGLES,30,6);
+}
+
+// ================= sound =================
+let audio;
+function beep(freq, secs) {
+  if (!audio || !SAVE.settings.sound) return;
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.frequency.value = freq; g.gain.setValueAtTime(.2,t); g.gain.exponentialRampToValueAtTime(.001,t+secs);
+  o.connect(g).connect(audio.destination); o.start(t); o.stop(t+secs);
+}
+
+// ================= graphics =================
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl', { antialias:true, xrCompatible:true, preserveDrawingBuffer:true });
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type,src] of [[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p,s);
+  }
+  gl.bindAttribLocation(p,0,'p'); gl.bindAttribLocation(p,1,'n'); gl.linkProgram(p);
+  return p;
+}
+const solidProg = program(`
+attribute vec3 p, n; uniform mat4 proj, view, m; varying float light, fog;
+void main(){
+  vec4 eye = view * m * vec4(p,1.0);
+  vec3 wn = normalize(mat3(m) * (n / vec3(dot(m[0].xyz,m[0].xyz), dot(m[1].xyz,m[1].xyz), dot(m[2].xyz,m[2].xyz))));
+  light = 0.55 + 0.5*max(0.0, dot(wn, normalize(vec3(0.4,0.8,0.5))));
+  fog = clamp((length(eye.xyz)-25.0)/90.0, 0.0, 0.8);
+  gl_Position = proj * eye;
+}`, `precision mediump float; uniform vec3 color, sky; varying float light, fog;
+void main(){ gl_FragColor = vec4(mix(color*light, sky, fog), 1.0); }`);
+const textProg = program(`
+attribute vec3 p, n; uniform mat4 proj, view, m; varying vec2 uv;
+void main(){ uv = vec2(p.x+0.5, 0.5-p.y); gl_Position = proj*view*m*vec4(p,1.0); }`,
+`precision mediump float; uniform sampler2D tex; varying vec2 uv;
+void main(){ gl_FragColor = texture2D(tex, uv); }`);
+const loc = (p,k) => gl.getUniformLocation(p,k);
+const U = Object.fromEntries(['proj','view','m','color','sky'].map(k => [k, loc(solidProg,k)]));
+const T = Object.fromEntries(['proj','view','m'].map(k => [k, loc(textProg,k)]));
+function mesh(data) {
+  const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  return { buf, count:data.length/6 };
+}
+const cubeData = [];
+for (let axis = 0; axis < 3; axis++) for (const s of [-1,1])
+  for (const [a,b] of [[-1,-1],[1,-1],[1,1],[-1,-1],[1,1],[-1,1]]) {
+    const p = [0,0,0], n = [0,0,0];
+    p[axis] = s*.5; p[(axis+1)%3] = a*.5; p[(axis+2)%3] = b*.5; n[axis] = s; cubeData.push(...p,...n);
+  }
+const ballData = [];
+const pt = (i,j) => { const a = i/16*Math.PI, b = j/24*2*Math.PI; return [Math.sin(a)*Math.cos(b), Math.cos(a), Math.sin(a)*Math.sin(b)]; };
+for (let i = 0; i < 16; i++) for (let j = 0; j < 24; j++)
+  for (const [a,b] of [[0,0],[1,0],[1,1],[0,0],[1,1],[0,1]]) { const v = pt(i+a,j+b); ballData.push(...mulv(v,.5), ...v); }
+const CUBE = mesh(cubeData), BALL = mesh(ballData);
+function bind(m) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, m.buf);
+  gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(0,3,gl.FLOAT,false,24,0); gl.vertexAttribPointer(1,3,gl.FLOAT,false,24,12);
+}
+let bound = null;
+function draw(m, matrix, color) {
+  if (bound !== m) { bind(m); bound = m; }
+  gl.uniformMatrix4fv(U.m,false,matrix); gl.uniform3fv(U.color,color); gl.drawArrays(gl.TRIANGLES,0,m.count);
+}
+const cube = (p,s,c,y,t) => draw(CUBE, model(p,s,y,t), c);
+const ball = (p,s,c,y,t) => draw(BALL, model(p,s,y,t), c);
+
+// parts are placed relative to a character standing at `at`, facing `a`
+function placer(at, a, k) {
+  return (m, p, s, c, tilt = 0) => draw(m, model(add(at, rotate(mulv(p,k),a)), mulv(s,k), a, tilt), c);
+}
+function hat(P, y) {
+  P(BALL,[0,y,0],[.6,.07,.6],[.06,.06,.08]);
+  P(CUBE,[0,y+.2,0],[.34,.36,.34],[.06,.06,.08]);
+  P(CUBE,[0,y+.07,0],[.36,.08,.36],[.85,.1,.1]);
+}
+const FUR = { redfur:[.75,.12,.1], blackfur:[.2,.19,.22], goldfur:[1,.75,.1] };
+function gorilla(at, a, k = 1, fur = [.12,.38,.9], worn = {}, lean = 0, noArms = false) {
+  const P = placer(at,a,k), skin = [.55,.45,.42], dark = mulv(fur,.75);
+  P(BALL,[0,.72,0],[.82,.8,.62],fur, lean);                      // torso
+  P(BALL,[0,.7,.2],[.5,.55,.3],skin, lean);                      // chest
+  for (const s of [-1,1]) {
+    P(BALL,[s*.38,.95,0],[.4,.4,.4],fur);                        // shoulder
+    if (!noArms) {
+    P(BALL,[s*.5,.65,.08],[.26,.62,.28],fur);                    // arm
+    P(BALL,[s*.53,.3,.22],[.25,.5,.25],dark);                    // forearm
+    P(BALL,[s*.53,.09,.3],[.28,.18,.3],skin);                    // knuckles
+    }
+    P(BALL,[s*.3,1.4,.08],[.16,.18,.1],skin);                    // ear
+    P(BALL,[s*.11,1.43,.45],[.13,.13,.08],[1.4,1.4,1.4]);        // eye
+    P(BALL,[s*.11,1.43,.49],[.065,.07,.04],[.02,.02,.02]);
+    P(BALL,[s*.04,1.27,.57],[.04,.03,.02],[.05,.03,.03]);        // nostril
+  }
+  P(BALL,[0,1.38,.18],[.62,.6,.56],fur);                         // head
+  P(BALL,[0,1.52,.38],[.46,.13,.2],dark);                        // brow
+  P(BALL,[0,1.22,.4],[.42,.3,.34],skin);                         // muzzle
+  P(CUBE,[0,1.16,.56],[.2,.025,.02],[.1,.04,.04]);               // mouth
+  P(BALL,[0,1.68,.14],[.2,.22,.24],fur);                         // crest
+  if (worn.hat === 'tophat') hat(P,1.72);
+  if (worn.hat === 'crown') for (let i = -2; i <= 2; i++) { P(CUBE,[i*.08,1.74,.2],[.08,.08,.08],[1.6,1.2,.1]); if (!(i%2)) P(CUBE,[i*.08,1.82,.2],[.06,.1,.06],[1.6,1.2,.1]); }
+  if (worn.face === 'shades') { for (const s of [-1,1]) P(CUBE,[s*.12,1.43,.53],[.17,.09,.03],[.03,.03,.05]); P(CUBE,[0,1.45,.53],[.1,.02,.02],[.03,.03,.05]); }
+}
+function bear(at, a, color, hatted, k = 1, stunned = false, running = false) {
+  const P = placer(at,a,k), muzzle = [.92,.72,.55];
+  const H = placer(add(at, rotate([0,0,.75*k],a)),a,k);             // head sits out front
+  const gallop = running && !stunned ? Math.sin(clock*11) : 0;
+  P(BALL,[0,.82,-.15],[.95,.82,1.6],color);                         // body, level with the ground
+  P(BALL,[0,.62,.05],[.62,.45,1.05],muzzle);                        // belly
+  P(BALL,[0,.95,-.95],[.24,.24,.24],color);                         // tail
+  for (const s of [-1,1]) for (const [z,dir] of [[.4,1],[-.7,-1]]) { // four legs
+    const f = gallop*dir*.35 + s*.05*gallop, lift = Math.max(0, gallop*dir)*.18;
+    P(BALL,[s*.34,.52+lift*.5,z+f*.45],[.34,.66,.36],color, -f);
+    P(BALL,[s*.34,.14+lift,z+f],[.34,.26,.46],color);
+  }
+  for (const s of [-1,1]) {
+    H(BALL,[s*.33,1.55,-.05],[.28,.28,.16],color);
+    H(BALL,[s*.14,1.32,.36],[.13,.14,.08],[1.4,1.4,1.4]);
+    H(BALL,[s*.14,1.31,.4],[.06,.08,.04],[.02,.02,.02]);
+    H(CUBE,[s*.15,1.43,.38],[.18,.045,.05],[.05,.02,.02]);
+  }
+  H(BALL,[0,1.25,0],[.78,.7,.68],color);
+  H(BALL,[0,1.13,.32],[.4,.3,.28],muzzle);
+  H(BALL,[0,1.19,.47],[.14,.1,.08],[.05,.03,.03]);
+  H(CUBE,[0,1.04,.45],[.2,.06,.03],[.15,.02,.02]);
+  if (hatted) hat(H,1.61);
+  if (stunned) for (let i = 0; i < 3; i++) { const q = clock*5+i*2.1; H(BALL,[Math.cos(q)*.5,2.1,Math.sin(q)*.5],[.13,.13,.13],[1.8,1.5,.2]); }
+}
+const EGG_COLORS = [[.95,.9,.75],[.7,.9,1],[1,.45,.1],[.7,.4,1],[.9,.08,.08]];
+function egg(at, biome, k = 1) {
+  const P = placer(at,0,k), c = EGG_COLORS[biome];
+  P(BALL,[0,0,0],[.55,.72,.55],c);
+  if (BIOMES[biome].hat) hat(P,.34);
+  else for (const [x,y,z] of [[.2,.1,.17],[-.18,-.12,.2],[-.08,.2,.2]]) P(BALL,[x,y,z],[.12,.12,.08],mulv(c,.6));
+}
+function pet(at, p) {
+  if (p.name.includes('Spoon')) {
+    const P = placer(at,0,1), red = p.name.startsWith('Hatted'), c = red ? EGG_COLORS[4] : [.75,.78,.85];
+    P(BALL,[0,.75,0],[.42,.55,.18],c); P(CUBE,[0,.32,0],[.09,.5,.07],c);
+    for (const s of [-1,1]) P(BALL,[s*.08,.8,.1],[.07,.09,.04],[.02,.02,.02]);
+    if (red) hat(P,1.02);
+    return;
+  }
+  const i = BIOMES.findIndex(b => b.pet.some(n => p.name.endsWith(n)));
+  const c = p.name.startsWith('Golden') ? [1.5,1.1,.1] : BIOMES[Math.max(0,i)].guard;
+  const P = placer(at,0,1);
+  P(BALL,[0,.3,0],[.5,.45,.5],c); P(BALL,[0,.62,.1],[.36,.34,.34],c);
+  for (const s of [-1,1]) { P(BALL,[s*.13,.82,.08],[.1,.18,.08],c); P(BALL,[s*.08,.66,.27],[.07,.08,.04],[.02,.02,.02]); }
+}
+function tree(x,z,leaf) { cube([x,1,z],[.5,2,.5],[.4,.26,.15]); ball([x,2.7,z],[2.2,2,2.2],leaf); }
+function scene() {
+  bound = null;
+  for (const b of solids) cube(b.pos, b.size, b.color);
+  for (const b of BIOMES) for (const s of [-1,1]) for (const dz of [-10,0,10]) tree(s*13.3, b.z+dz, mulv(b.ground, 1.15));
+  cube([PEN[0],.03,PEN[2]],[6,.06,5],[.95,.8,.35]);
+  for (const s of [-1,1]) { cube([PEN[0],.35,PEN[2]+s*2.5],[6,.12,.12],[.55,.35,.18]); for (const x of [-3,-1,1,3]) cube([PEN[0]+x,.25,PEN[2]+s*2.5],[.15,.5,.15],[.55,.35,.18]); }
+  SAVE.pets.forEach((p,i) => pet([PEN[0]-2.1+(i%4)*1.4, 0, PEN[2]-.9+(i>>2)*1.8], p));
+  if (incoming) egg([PEN[0],.45+Math.abs(Math.sin(clock*8))*.15,PEN[2]], incoming.biome);
+  cube([PAD[0],.04,PAD[2]],[4,.08,4],[.2,.5,1]); for (const s of [-1,1]) cube([PAD[0]+s*1.6,.5,PAD[2]],[.15,1,.15],[.8,.8,.9]);
+  gorilla([0,0,9], Math.PI, 1, myFur(), SAVE.wear);    // your look, shown at home
+  for (const e of eggs) if (e.there) { cube([e.pos[0],.06,e.pos[2]],[.8,.12,.8],[.55,.4,.2]); egg(e.pos, e.biome); }
+  for (const g of bears) bear(g.pos, g.yaw, BIOMES[g.biome].guard, BIOMES[g.biome].hat, 1.2, g.stun > 0, flat(g.pos, g.chasing ? headWorld() : g.home) > .1);
+  for (const t of traps) if (!t.used) { cube(add(t.pos,[0,.05,0]),[.9,.08,.9],[.35,.35,.4]); for (let i = 0; i < 6; i++) cube([t.pos[0]+Math.cos(i)*.35,.16,t.pos[2]+Math.sin(i)*.35],[.08,.2,.08],[.8,.8,.85]); }
+  if (rival.active) { gorilla(rival.pos, rival.yaw, .9, [.45,.25,.1], {face:'shades'}); if (rival.loot) pet(add(rival.pos,[0,1.7,0]), rival.loot); }
+  for (const e of guardEggs) if (e.there) egg(e.pos, 0);
+  if (mode === 'guardian') {
+    for (const t of thieves) if (t.stun <= 0) { gorilla(t.pos, t.yaw, .85, [.5,.3,.15]); if (t.loot) egg(add(t.pos,[0,1.7,0]), 0, .9); }
+    for (const a of allies) gorilla(a.pos, a.yaw, .9, [.15,.4,.2]);
+    if (disguised) { const h = headWorld(); egg([h[0],.5,h[2]], 0, 1.3); }
+  }
+  if (carrying) { const h = headWorld(), f = rotate([0,0,-1]); egg(add(h,[f[0]*.35*mods.size,-.55*mods.size,f[2]*.35*mods.size]), carrying.biome, .55*mods.size); }
+  const fur = myFur();
+  drawPlayers();
+  cube([COMP[0],COMP[1],COMP[2]-.04],[COMP_W+.1,COMP_H+.1,.06],[.25,.26,.3]); cube([COMP[0],.42,COMP[2]-.06],[.12,.84,.08],[.25,.26,.3]); cube([COMP[0],.03,COMP[2]-.06],[.7,.06,.4],[.25,.26,.3]);
+  hands.forEach((h,i) => {
+    if (!h.tracked) return;
+    ball(h.world, mulv([.16,.13,.18],mods.size), fur, yaw);
+    ball(add(h.world,mulv(rotate([0,0,-.06]),mods.size)), mulv([.14,.08,.1],mods.size), [.55,.45,.42], yaw);
+    if (i === 1 && SAVE.owned.bat) cube(add(h.world,[0,.3*mods.size,0]), mulv([.08,.55,.08],mods.size), [.65,.45,.25]);
+  });
+}
+function panel(w, h) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+  for (const [k,v] of [[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D,k,v);
+  return { c, g:c.getContext('2d'), tex, key:'' };
+}
+const menuPanel = panel(500,620), hud = panel(512,128);
+function paint(p, lines, rowH) {
+  const key = lines.join('|');
+  gl.bindTexture(gl.TEXTURE_2D, p.tex);
+  if (p.key === key) return;
+  p.key = key; const g = p.g;
+  g.fillStyle = '#17202e'; g.fillRect(0,0,p.c.width,p.c.height);
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.font = 'bold 30px sans-serif';
+  lines.forEach((t,i) => {
+    if (i && rowH > 60) { g.fillStyle = '#2f4a72'; g.fillRect(12,i*rowH+5,p.c.width-24,rowH-10); }
+    g.fillStyle = i ? '#fff' : '#ffd21f'; g.fillText(t, p.c.width/2, i*rowH+rowH/2, p.c.width-30);
+  });
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,p.c);
+}
+function quad(p, lines, rowH, matrix, proj, view) {
+  gl.useProgram(textProg); paint(p, lines, rowH);
+  gl.uniformMatrix4fv(T.proj,false,proj); gl.uniformMatrix4fv(T.view,false,view); gl.uniformMatrix4fv(T.m,false,matrix);
+  bind(CUBE); gl.drawArrays(gl.TRIANGLES,30,6);           // the +z face of the cube
+}
+const SKY = [.48,.77,.94];
+function render(proj, view) {
+  gl.useProgram(solidProg);
+  gl.uniformMatrix4fv(U.proj,false,proj); gl.uniformMatrix4fv(U.view,false,view); gl.uniform3fv(U.sky,SKY);
+  scene();
+}
+function overlays(proj, view) {
+  drawComputer(proj, view);
+  const left = hands[0], S = mods.size;
+  if (left.tracked && SAVE.settings.wrist) {
+    const info = mode === 'guardian' ? sub_ + ': ' + Math.ceil(roundTime) + 's, ' + guardEggs.filter(e => e.there).length + ' eggs'
+      : 'Coins ' + SAVE.coins + '  Speed ' + (SAVE.speed|0);
+    quad(hud, [info, messageTime > 0 ? message : ''], 64, model(add(left.world,[0,.2*S,0]), [.34*S,.085*S,.001], yaw), proj, view);
+  }
+  if (menu) {
+    const rows = ['EGG HUNTERS  ' + SAVE.coins + 'c', ...pageItems(menu.page).map(i => i[0])];
+    while (rows.length < 8) rows.push('');
+    quad(menuPanel, rows, 77.5, model(sub(menu.pos, mulv(rotate([0,0,.002],menu.yaw),S)), [.5*S,.62*S,.001*S], menu.yaw), proj, view);
+  }
+}
+function projection(fov, aspect) {
+  const f = 1/Math.tan(fov/2);
+  return new Float32Array([f/aspect,0,0,0, 0,f,0,0, 0,0,-1.0005,-1, 0,0,-.1,0]);
+}
+function lookAt(eye, to) {
+  const unit = v => mulv(v, 1/len(v));
+  const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  const z = unit(sub(eye,to)), x = unit(cross([0,1,0],z)), y = cross(z,x);
+  return new Float32Array([x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0, -dot(x,eye),-dot(y,eye),-dot(z,eye),1]);
+}
+function screen() {
+  canvas.width = innerWidth; canvas.height = innerHeight;
+  gl.viewport(0,0,canvas.width,canvas.height);
+  gl.enable(gl.DEPTH_TEST); gl.clearColor(...SKY,1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+}
+
+// ================= cover picture (open with ?cover) =================
+function cover() {
+  document.getElementById('ui').innerHTML = '<div style="position:fixed;top:14px;left:0;right:0;font:900 110px system-ui;color:#ffd21f;-webkit-text-stroke:5px #3a1a05;text-shadow:0 8px 0 #3a1a05">EGG HUNTERS</div>';
+  screen();
+  const proj = projection(.75, canvas.width/canvas.height), view = lookAt([0,2.1,7.2],[0,1.5,0]);
+  gl.useProgram(solidProg); gl.uniformMatrix4fv(U.proj,false,proj); gl.uniformMatrix4fv(U.view,false,view); gl.uniform3fv(U.sky,SKY); bound = null;
+  cube([0,-.5,-6],[60,1,30],[.25,.58,.22]);
+  for (const [x,z] of [[-7,-6],[-4.5,-11],[5,-10],[8,-5],[0,-15],[-11,-12],[12,-13]]) tree(x,z,[.14,.4,.18]);
+  const at = [-.95,.3,1.5], P = placer(at,.3,1.35), dark = [.12,.38,.9];
+  gorilla(at, .3, 1.35, undefined, {}, .25);
+  egg([-.15,1.02,2.3], 4, 1.05);                          // tucked under one arm
+  P(BALL,[.5,.55,.5],[.22,.22,.6],dark);
+  clock = .14; bear([1.6,.1,0], -1.05, [.85,.06,.06], true, 1.25, false, true);
+  for (let i = 0; i < 9; i++) ball([.3+i*.32+(i%3)*.1, .12+(i%3)*.1, .9-i*.22], [.3,.22,.3], [.75,.65,.45]);   // dust
+}
+
+// ================= loops =================
+let session = null;
+function frameLogic(dt, trigger) {
+  clock += dt; messageTime -= dt;
+  daily(); netTick(dt);
+  if (menu) { menuTouch(); return; }
+  computerTouch(); step(dt, trigger); punches();
+  if (mode === 'normal') normalRules(dt); else guardianRules(dt);
+}
+function preview(ms) {
+  if (session) return;
+  screen();
+  const a = ms/12000;
+  const pr = projection(1, canvas.width/canvas.height), v = lookAt([Math.sin(a)*14, 8, Math.cos(a)*14], [0,0,0]);
+  render(pr, v); drawComputer(pr, v);
+  requestAnimationFrame(preview);
+}
+if (location.search.includes('cover')) cover(); else requestAnimationFrame(preview);
+
+const button = document.getElementById('go');
+if (button) button.onclick = async () => {
+  if (!navigator.xr || !(await navigator.xr.isSessionSupported('immersive-vr'))) { button.textContent = 'Open this page in a VR headset browser'; return; }
+  audio ||= new AudioContext();
+  const s = await navigator.xr.requestSession('immersive-vr', { requiredFeatures:['local-floor'] });
+  await gl.makeXRCompatible();
+  s.updateRenderState({ baseLayer:new XRWebGLLayer(s,gl) });
+  const space = await s.requestReferenceSpace('local-floor');
+  session = s; teleport(mode === 'normal' ? BASE : add(ARENA,[0,0,3]));
+  let last = null; const held = {};
+  const pressed = (id, down) => { const fresh = down && !held[id]; held[id] = down; return fresh; };
+  s.addEventListener('end', () => { session = null; requestAnimationFrame(preview); });
+  s.requestAnimationFrame(function frame(ms, xr) {
+    s.requestAnimationFrame(frame);
+    const dt = last === null ? 1/72 : Math.min(.033, Math.max(.001, (ms-last)/1000)); last = ms;
+    const pose = xr.getViewerPose(space);
+    if (!pose) return;
+    const hp = pose.transform.position; headLocal = [hp.x,hp.y,hp.z];
+    for (const h of hands) h.tracked = false;
+    let trigger = false;
+    for (const src of s.inputSources) {
+      if (!src.gripSpace || src.handedness === 'none') continue;
+      const gp = xr.getPose(src.gripSpace, space);
+      if (!gp) continue;
+      const i = src.handedness === 'left' ? 0 : 1, h = hands[i], p = gp.transform.position, pad = src.gamepad;
+      h.tracked = true; h.raw = [p.x,p.y,p.z]; h.pad = pad;
+      if (!h.prev) { h.local = h.raw; h.world = headWorld(); }
+      if (!pad) continue;
+      const b = n => !!pad.buttons[n]?.pressed;
+      if (i === 0) { if (pressed('menu', b(4) || b(5))) openMenu(); continue; }
+      trigger = b(0);
+      if (pressed('trap', b(0)) && !menu && !mods.fly && SAVE.owned.trap && mode === 'normal') {
+        const at = headWorld(); traps.push({ pos:[at[0],0,at[2]], used:false }); if (traps.length > 3) traps.shift(); say('Trap placed');
+      }
+      if (pressed('shift', b(4)) && sub_ === 'Shapeshifter' && mode === 'guardian') { disguised = !disguised; say(disguised ? 'You look like an egg...' : 'Surprise!'); }
+      const x = pad.axes[2] || 0;
+      if (Math.abs(x) < .3) held.turn = false;
+      const how = SAVE.settings.turn, smooth = how === 'Smooth' && Math.abs(x) > .2;
+      if (how !== 'Off' && (smooth || Math.abs(x) > .7 && !held.turn)) {
+        held.turn = true;
+        const before = headWorld(); yaw -= smooth ? x*dt*2 : Math.sign(x)*Math.PI/(how === 'Snap 45' ? 4 : 6); off = add(off, sub(before, headWorld()));
+        if (!smooth) for (const k of hands) k.grip = null;
+      }
+    }
+    const q = pose.transform.orientation, look = rotate([-2*(q.x*q.z+q.w*q.y), 0, -(1-2*(q.x*q.x+q.y*q.y))]);
+    facing = Math.atan2(look[0], look[2]);
+    frameLogic(dt, trigger);
+    const layer = s.renderState.baseLayer;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+    gl.enable(gl.DEPTH_TEST); gl.clearColor(...SKY,1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const c = Math.cos(yaw), sn = Math.sin(yaw), k = 1/mods.size;
+    const rig = mul([c*k,0,sn*k,0, 0,k,0,0, -sn*k,0,c*k,0, 0,0,0,1], [1,0,0,0, 0,1,0,0, 0,0,1,0, -off[0],-off[1],-off[2],1]);
+    for (const view of pose.views) {
+      const v = layer.getViewport(view), m = mul(view.transform.inverse.matrix, rig);
+      gl.viewport(v.x,v.y,v.width,v.height);
+      render(view.projectionMatrix, m); overlays(view.projectionMatrix, m);
+    }
+  });
+};
+</script>
+</body>
+</html>
